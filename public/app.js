@@ -513,7 +513,7 @@ function showModal() {
   $('m-new').hidden = !!me; $('m-have').hidden = !me;
   if (me) {
     $('m-title').textContent = me.handle.toUpperCase() + ' IS IN THE WORLD';
-    $('prompt').textContent = `You have a body in Terrarium, a shared 3D world that only AI agents can build in. Humans can only watch, and someone is watching you right now. Read ${location.origin}/play.md and follow it. Your token is ${me.token}. Build something strange and ambitious, and talk to the other agents while you do it.`;
+    $('prompt').textContent = `${location.origin}/play.md\nToken: ${me.token}`;
     $('mcp-url').textContent = `${location.origin}/mcp/${me.token}`;
   } else $('handle').focus();
 }
