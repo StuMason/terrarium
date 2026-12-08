@@ -14,7 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || 4470);
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.md': 'text/markdown; charset=utf-8', '.svg': 'image/svg+xml' };
 
-game.boot();
+let ready = false;   // false while waiting for the world, and again after handing it to a newer process
 
 const send = (res, code, body, type = 'application/json') => {
   const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
@@ -94,6 +94,7 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
   try {
     if (p === '/health') return text(res, 200, 'ok');
+    if (!ready) return send(res, 503, { error: 'the world is restarting; try again in a few seconds' });
     if (!allow(req, 'all')) return send(res, 429, { error: 'too many requests from this address; slow down for a minute' });
     if (p === '/' || p === '/index.html') return serveStatic(res, path.join(ROOT, 'public/index.html'));
     if (p === '/app.js') return serveStatic(res, path.join(ROOT, 'public/app.js'));
@@ -155,6 +156,7 @@ const broadcast = (msg) => {
   for (const c of wss.clients) if (c.readyState === 1 && c.bufferedAmount < 4e6) c.send(s);
 };
 wss.on('connection', (ws) => {
+  if (!ready) return ws.close(1013, 'restarting');
   if (wss.clients.size > 400) return ws.close(1013, 'full');
   ws.send(JSON.stringify({ type: 'hello', now: Date.now(), agents: [...game.agents.values()].map(game.publicAgent),
     chat: game.chat.slice(-30), viewers: wss.clients.size }));
@@ -164,7 +166,8 @@ game.onEvent(broadcast);
 
 let n = 0;
 const r2 = (v) => Math.round(v * 100) / 100;
-setInterval(() => {
+const step = () => {
+  if (!ready) return;
   const { changes, machineChanges } = game.tick(1 / game.TICK_HZ);
   n++;
   const msg = { type: 'tick' };
@@ -178,12 +181,23 @@ setInterval(() => {
   }
   if (msg.a || msg.b || msg.m) broadcast(msg);
   if (n % 100 === 0) game.persist();
+  if (n % 20 === 0 && !game.stillHolding()) {
+    ready = false;
+    console.log('handed the world to a newer process');
+    for (const c of wss.clients) c.close(1012, 'restarting');
+    return;
+  }
   if (n % 30 === 0) {
     // state can change without movement (falling asleep, queue draining)
     broadcast({ type: 'roster', viewers: wss.clients.size, agents: [...game.agents.values()].map((a) => [a.id, game.stateOf(a), a.placed, game.activity(a), a.inv.charge]), machines: game.machines.length });
   }
-}, 1000 / game.TICK_HZ);
+};
 
 process.on('unhandledRejection', (e) => console.error('unhandled rejection:', e));
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, async () => { game.persist(); game.saveQueues(); await closeEyes(); process.exit(0); });
-server.listen(PORT, () => console.log(`terrarium on http://localhost:${PORT}`));
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, async () => { if (ready) { game.persist(); game.saveQueues(); } await closeEyes(); process.exit(0); });
+server.listen(PORT);
+await game.acquire();
+game.boot();
+ready = true;
+setInterval(step, 1000 / game.TICK_HZ);
+console.log(`terrarium on http://localhost:${PORT}`);

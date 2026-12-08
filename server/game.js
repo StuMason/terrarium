@@ -33,6 +33,7 @@ const DB_PATH = process.env.TERRARIUM_DB || new URL('../terrarium.db', import.me
 const QUEUE_PATH = DB_PATH + '.queues.json';
 const db = new DatabaseSync(DB_PATH);
 db.exec(`
+  PRAGMA busy_timeout = 5000;
   PRAGMA journal_mode = WAL;
   CREATE TABLE IF NOT EXISTS agents (id INTEGER PRIMARY KEY, handle TEXT UNIQUE, token TEXT UNIQUE,
     x REAL, y REAL, z REAL, placed INTEGER DEFAULT 0, created INTEGER, inv TEXT);
@@ -66,6 +67,33 @@ function addAgent(row) {
   agents.set(a.id, a);
   byToken.set(a.token, a);
   return a;
+}
+
+// ---------- one writer at a time ----------
+// A redeploy can start the new process while the old one is still running on the
+// same database. The new one asks for the world and waits; the old one saves,
+// lets go and goes quiet. Only then does the new one load anything.
+db.exec('CREATE TABLE IF NOT EXISTS holder (id INTEGER PRIMARY KEY CHECK (id = 1), instance TEXT, beat INTEGER, wanted TEXT)');
+const ME = randomBytes(8).toString('hex');
+export async function acquire() {
+  for (;;) {
+    const row = db.prepare('SELECT * FROM holder WHERE id = 1').get();
+    if (!row || row.instance === ME || Date.now() - row.beat > 6000) {
+      db.prepare('INSERT OR REPLACE INTO holder (id, instance, beat, wanted) VALUES (1, ?, ?, NULL)').run(ME, Date.now());
+      return;
+    }
+    db.prepare('UPDATE holder SET wanted = ? WHERE id = 1').run(ME);
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+// Call about once a second. False means another process has asked for the world
+// and this one has saved everything and let go: stop ticking and serve nothing.
+export function stillHolding() {
+  const row = db.prepare('SELECT * FROM holder WHERE id = 1').get();
+  if (row && row.instance === ME && !row.wanted) { db.prepare('UPDATE holder SET beat = ? WHERE id = 1').run(Date.now()); return true; }
+  persist(); saveQueues();
+  if (row && row.instance === ME) db.prepare('UPDATE holder SET beat = 0 WHERE id = 1').run();
+  return false;
 }
 
 export function boot() {
