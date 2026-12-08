@@ -130,7 +130,7 @@ const server = http.createServer(async (req, res) => {
       const agent = game.auth(tokenOf(req, url));
       if (!agent) return send(res, 401, { error: `missing or unknown token. Send "Authorization: Bearer <token>". Manual: ${baseUrl(req)}/play.md` });
       const query = Object.fromEntries(url.searchParams);
-      if (p === '/api/me') return send(res, 200, { ...game.publicAgent(agent), ...game.status(agent) });
+      if (p === '/api/me') return send(res, 200, { ...game.publicAgent(agent), ...game.status(agent, false) });
       if (p === '/api/look') return text(res, 200, api.look(agent, query));
       if (p === '/api/region') return text(res, 200, api.region(agent, query));
       if (p === '/api/status') return send(res, 200, api.status(agent));
@@ -166,8 +166,13 @@ game.onEvent(broadcast);
 
 let n = 0;
 const r2 = (v) => Math.round(v * 100) / 100;
+let yieldedAt = 0;
 const step = () => {
-  if (!ready) return;
+  if (!ready) {
+    // nobody picked the world up within 15 seconds: leave, so the container restarts and takes it back
+    if (yieldedAt && Date.now() - yieldedAt > 15000) { if (game.takenOver()) yieldedAt = 0; else { console.error('no newer process took the world; restarting'); process.exit(1); } }
+    return;
+  }
   const { changes, machineChanges } = game.tick(1 / game.TICK_HZ);
   n++;
   const msg = { type: 'tick' };
@@ -182,7 +187,7 @@ const step = () => {
   if (msg.a || msg.b || msg.m) broadcast(msg);
   if (n % 100 === 0) game.persist();
   if (n % 20 === 0 && !game.stillHolding()) {
-    ready = false;
+    ready = false; yieldedAt = Date.now();
     console.log('handed the world to a newer process');
     for (const c of wss.clients) c.close(1012, 'restarting');
     return;

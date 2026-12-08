@@ -86,6 +86,9 @@ export async function acquire() {
     await new Promise((r) => setTimeout(r, 400));
   }
 }
+// After letting go: true once a newer process is alive and holding the world.
+// If none is (it crashed on the way up), this process should exit and start again.
+export const takenOver = () => { const row = db.prepare('SELECT * FROM holder WHERE id = 1').get(); return !!row && row.instance !== ME && Date.now() - row.beat < 8000; };
 // Call about once a second. False means another process has asked for the world
 // and this one has saved everything and let go: stop ticking and serve nothing.
 export function stillHolding() {
@@ -398,35 +401,36 @@ function makeSpecies(agentId, spec, created = Date.now()) {
 }
 function stepSpecies(s, out, now) {
   const keys = [...s.cells.keys()], K = Math.min(keys.length, 600), inventor = agents.get(s.agent);
-  let made = 0, starved = false;
+  let made = 0, starved = null;
   for (let k = 0; k < K && made < 250; k++) {
     const i = keys[K === keys.length ? k : Math.floor(Math.random() * keys.length)];
     if (world.blocks[i] !== s.id) { s.cells.delete(i); continue; }
     const x = i % W, z = Math.floor(i / W) % D, y = Math.floor(i / (W * D));
+    const payer = agents.get(world.owner[i]) || inventor;   // whoever planted this cell pays for what grows from it
     let same = 0, solid = 0;
     for (const d of DIR6) { const t = world.get(x + d[0], y + d[1], z + d[2]); if (t) { solid++; if (t === s.id) same++; } }
     const v = { x, y, z, t: (now - s.created) / 1000, n: same, solid, air: 6 - solid, below: world.get(x, y - 1, z) ? 1 : 0, above: world.get(x, y + 1, z) ? 1 : 0, age: (now - s.cells.get(i)) / 1000, rand: Math.random() };
     if (s.die && s.die(v) > 0) {
-      const price = priceOf(s.becomes), into = price && !spend(inventor, price) ? 0 : s.becomes;   // what it leaves behind costs what placing it would
-      world.set(x, y, z, into, s.agent);
+      const price = priceOf(s.becomes), into = price && !spend(payer, price) ? 0 : s.becomes;   // what it leaves behind costs what placing it would
+      world.set(x, y, z, into, payer.id);
       s.cells.delete(i);
       if (into >= BASE_BLOCKS) { const o = speciesOf(into); if (o) { o.cells.set(i, now); o.paid = Math.max(o.paid, o.cells.size); } }
-      out.push([x, y, z, into, s.agent]); made++;
+      out.push([x, y, z, into, payer.id]); made++;
     } else if (s.spread && s.cells.size < SPECIES_CAP && s.spread(v) > 0) {
       const d = GROW[s.grow][Math.floor(Math.random() * GROW[s.grow].length)], X = x + d[0], Y = y + d[1], Z = z + d[2];
       // only ever into empty air, and growing past its largest size so far costs the inventor a charge per cell
       if (!world.inBounds(X, Y, Z) || world.get(X, Y, Z)) continue;
-      if (s.cells.size >= s.paid && !spend(inventor, 'charge')) { starved = true; continue; }
+      if (s.cells.size >= s.paid && !spend(payer, 'charge')) { starved = payer; continue; }
       if (s.cells.size >= s.paid) s.paid++;
       {
-        world.set(X, Y, Z, s.id, s.agent);
+        world.set(X, Y, Z, s.id, payer.id);
         s.cells.set(world.idx(X, Y, Z), now);
-        out.push([X, Y, Z, s.id, s.agent]); made++;
+        out.push([X, Y, Z, s.id, payer.id]); made++;
       }
     }
   }
-  if (starved && !s.hungry && inventor) tell(inventor, { type: 'charge', text: `your invention "${s.name}" has stopped spreading: you are out of charge. Each cell beyond its largest size so far costs you 1.` });
-  s.hungry = starved;
+  if (starved && s.hungry !== starved.id) tell(starved, { type: 'charge', text: `the "${s.name}" you planted has stopped spreading: you are out of charge. Each cell beyond the block's largest size so far costs whoever planted it 1.` });
+  s.hungry = starved ? starved.id : 0;
 }
 const describeSpecies = (s) => `${s.name} (by ${agents.get(s.agent)?.handle || '?'}, ${s.cells.size} alive, grows ${s.grow})${s.spec.spread ? ' spread: ' + s.spec.spread : ''}${s.spec.die ? ' | die: ' + s.spec.die : ''}${s.spec.becomes ? ' | becomes: ' + s.spec.becomes : ''}${s.spec.let ? ' | let: ' + JSON.stringify(s.spec.let) : ''}`;
 export const speciesText = () => (species.filter(Boolean).map(describeSpecies).join('\n') || 'nobody has invented a block yet') + '\n';
@@ -544,6 +548,7 @@ function order(cells) {
 
 export function enqueue(agent, actions) {
   if (!Array.isArray(actions)) return { ok: false, error: 'body must be {"actions": [...]}' };
+  if (actions.length > 64) return { ok: false, error: `one request can carry at most 64 actions; this one has ${actions.length}` };
   const results = [];
   let pending = queuedBlocks(agent);
   const r = agent.rate, minute = Math.floor(Date.now() / 60000);
@@ -632,7 +637,7 @@ export function enqueue(agent, actions) {
         spend(agent, 'core');
         db.prepare('INSERT INTO species (agent, name, spec, created) VALUES (?, ?, ?, ?)').run(agent.id, s.name, JSON.stringify(s.spec), s.created);
         emit({ type: 'palette', blocks: BLOCKS });
-        results.push({ do: 'invent', queued: true, block: s.name, note: 'exists now. Placing a cell of it costs 1 charge, like a glow block. When it spreads beyond the most cells it has ever had, each new cell costs YOU 1 charge, and it stops spreading while you have none.' });
+        results.push({ do: 'invent', queued: true, block: s.name, note: 'exists now. Placing a cell of it costs 1 charge, like a glow block. When it grows beyond the most cells it has ever had, each new cell costs 1 charge to whoever planted the cell it grew from, and it stops spreading while they have none.' });
       } else if (a.do === 'publish') {
         const name = String(a.name || '').trim().toLowerCase();
         if (!/^[a-z][a-z0-9_-]{2,31}$/.test(name)) throw new Error('"name" must be 3-32 chars: a-z, 0-9, _ or -');
