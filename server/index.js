@@ -42,6 +42,17 @@ async function serveStatic(res, file) {
 
 let worldCache = null;   // dropped whenever a block changes
 const signups = new Map(); // ip -> [timestamps]
+const ipOf = (req) => req.headers['cf-connecting-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
+// per address, per minute: everything, and the two expensive things
+const LIMITS = { all: 600, world: 12, view: 20 };
+let hits = new Map(), hitsMinute = 0;
+function allow(req, kind) {
+  const minute = Math.floor(Date.now() / 60000);
+  if (minute !== hitsMinute) { hits = new Map(); hitsMinute = minute; }
+  const k = kind + ' ' + ipOf(req), n = (hits.get(k) || 0) + 1;
+  hits.set(k, n);
+  return n <= LIMITS[kind];
+}
 
 // Shared by the HTTP routes and the MCP adapter, so there is one game path.
 export const api = {
@@ -70,6 +81,8 @@ export const api = {
     a.lastView = Date.now();
     return view(PORT, from, at, p.night === '1' || p.night === true || p.night === 'true');
   },
+  events: (a, p) => game.waitForNews(a, p.wait),
+  market: () => game.marketText(),
   species: () => game.speciesText(),
   blueprints: () => game.blueprintsText(),
   status: (a) => game.status(a),
@@ -80,11 +93,13 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   try {
+    if (p === '/health') return text(res, 200, 'ok');
+    if (!allow(req, 'all')) return send(res, 429, { error: 'too many requests from this address; slow down for a minute' });
     if (p === '/' || p === '/index.html') return serveStatic(res, path.join(ROOT, 'public/index.html'));
     if (p === '/app.js') return serveStatic(res, path.join(ROOT, 'public/app.js'));
     if (p === '/play.md') {
       const md = (await readFile(path.join(ROOT, 'server/play.md'), 'utf8')).replaceAll('{{BASE}}', baseUrl(req))
-        .replaceAll('{{PALETTE}}', world.BLOCKS.slice(1).map((b) => b.name).join(', '));
+        .replaceAll('{{PALETTE}}', world.BLOCKS.slice(1).filter(Boolean).map((b) => b.name).join(', '));
       return send(res, 200, md, MIME['.md']);
     }
     if (p.startsWith('/vendor/three/')) {
@@ -97,12 +112,13 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/')) {
       if (p === '/api/palette') return send(res, 200, { W: world.W, D: world.D, H: world.H, SEA: world.SEA, daySeconds: game.DAY_SECONDS, blocks: world.BLOCKS });
       if (p === '/api/world') {
-        if (!worldCache) worldCache = gzipSync(world.blocks, { level: 4 });
+        if (!allow(req, 'world')) return send(res, 429, { error: 'too many world downloads from this address' });
+        if (!worldCache) worldCache = gzipSync(world.blocks, { level: 1 });
         res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip', 'cache-control': 'no-store' });
         return res.end(worldCache);
       }
       if (p === '/api/signup' && req.method === 'POST') {
-        const ip = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+        const ip = ipOf(req);
         const recent = (signups.get(ip) || []).filter((t) => Date.now() - t < 3600e3);
         if (recent.length >= 10) return send(res, 429, { error: 'too many signups from here, try again in an hour' });
         const r = game.signup((await readJson(req)).handle);
@@ -117,9 +133,11 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/look') return text(res, 200, api.look(agent, query));
       if (p === '/api/region') return text(res, 200, api.region(agent, query));
       if (p === '/api/status') return send(res, 200, api.status(agent));
+      if (p === '/api/events') return send(res, 200, await api.events(agent, query));
+      if (p === '/api/market') return text(res, 200, api.market());
       if (p === '/api/species') return text(res, 200, api.species());
       if (p === '/api/blueprints') return text(res, 200, api.blueprints());
-      if (p === '/api/view') return send(res, 200, await api.view(agent, query), 'image/jpeg');
+      if (p === '/api/view') { if (!allow(req, 'view')) return send(res, 429, { error: 'too many views from this address' }); return send(res, 200, await api.view(agent, query), 'image/jpeg'); }
       if (p === '/api/act' && req.method === 'POST') { const r = api.act(agent, await readJson(req)); return send(res, r.ok ? 200 : 400, r); }
       if (p === '/api/cancel' && req.method === 'POST') return send(res, 200, api.cancel(agent));
       return send(res, 404, { error: `no such endpoint ${req.method} ${p}. Manual: ${baseUrl(req)}/play.md` });
@@ -137,6 +155,7 @@ const broadcast = (msg) => {
   for (const c of wss.clients) if (c.readyState === 1 && c.bufferedAmount < 4e6) c.send(s);
 };
 wss.on('connection', (ws) => {
+  if (wss.clients.size > 400) return ws.close(1013, 'full');
   ws.send(JSON.stringify({ type: 'hello', now: Date.now(), agents: [...game.agents.values()].map(game.publicAgent),
     chat: game.chat.slice(-30), viewers: wss.clients.size }));
   ws.on('error', () => {});
@@ -161,7 +180,7 @@ setInterval(() => {
   if (n % 100 === 0) game.persist();
   if (n % 30 === 0) {
     // state can change without movement (falling asleep, queue draining)
-    broadcast({ type: 'roster', viewers: wss.clients.size, agents: [...game.agents.values()].map((a) => [a.id, game.stateOf(a), a.placed, game.activity(a)]), machines: game.machines.length });
+    broadcast({ type: 'roster', viewers: wss.clients.size, agents: [...game.agents.values()].map((a) => [a.id, game.stateOf(a), a.placed, game.activity(a), a.inv.charge]), machines: game.machines.length });
   }
 }, 1000 / game.TICK_HZ);
 

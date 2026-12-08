@@ -42,13 +42,18 @@ export const BLOCKS = [
   { name: 'hazard', color: '#cf9e14', ch: 'H' },
   { name: 'copper', color: '#a3623a', ch: 'u' },
   { name: 'glow_blue', color: '#1f4dff', ch: '7', glow: true },
+  { name: 'ore', color: '#b8792b', ch: 'e' },
+  { name: 'crystal', color: '#b7a2ff', ch: 'y' },
 ];
 // names from before the world went industrial still work
 const ALIAS = { moss: 'scrub', sand: 'ash', frost: 'slag' };
 export const BLOCK_ID = Object.fromEntries(BLOCKS.map((b, i) => [b.name, i]));
 for (const [old, now] of Object.entries(ALIAS)) BLOCK_ID[old] = BLOCK_ID[now];
 
-// agents can invent blocks at runtime; ids only ever grow
+// Invented blocks start at a fixed id, so adding base blocks above never
+// renumbers what is stored in the database. Unused ids in between are null.
+export const INVENTED_FROM = 64;
+while (BLOCKS.length < INVENTED_FROM) BLOCKS.push(null);
 export function addBlock(def) { BLOCKS.push(def); BLOCK_ID[def.name] = BLOCKS.length - 1; return BLOCKS.length - 1; }
 
 export const blocks = new Uint8Array(W * D * H);
@@ -92,9 +97,18 @@ function fbm(x, z, s) {
   return sum / 0.96875;
 }
 
+// Where the ground holds something worth digging: 1 = ore, 2 = crystal, 0 = nothing.
+// Ore runs in seams near the surface of a few districts. Crystal is only under the high ground.
+export function vein(x, y, z, h, seed = 7) {
+  if (y > h || y < h - 9) return 0;
+  if (h > 27 && vnoise(x / 6 + y * 0.31, z / 6 - y * 0.23, seed + 71) > 0.74) return 2;
+  if (vnoise(x / 38, z / 38, seed + 60) > 0.62 && vnoise(x / 5 + y * 0.37, z / 5 - y * 0.29, seed + 61) > 0.72) return 1;
+  return 0;
+}
+
 export function generate(seed = 7) {
   tops.fill(-1);
-  const { stone, loam, scrub, ash, slag, wood, soot, rust, concrete, steel, glow_red, glow_amber } = BLOCK_ID;
+  const { stone, loam, scrub, ash, slag, wood, soot, rust, concrete, steel, glow_red, glow_amber, ore, crystal } = BLOCK_ID;
   for (let z = 0; z < D; z++) for (let x = 0; x < W; x++) {
     const nx = x / W - 0.5, nz = z / D - 0.5;
     const d = Math.sqrt(nx * nx + nz * nz) * 2;
@@ -111,6 +125,8 @@ export function generate(seed = 7) {
       let t = stone;
       if (y > h - 3) t = h <= SEA + 1 ? ash : loam;
       if (y === h) t = surf;
+      // Ore and crystal replace cells that were already solid, so the land keeps its shape.
+      if (h > SEA + 1) { const v = vein(x, y, z, h, seed); if (v) t = v === 1 ? ore : crystal; }
       set(x, y, z, t);
     }
   }
@@ -148,7 +164,7 @@ export function regionText(x0, y0, z0, dx, dy, dz) {
     }
     if (any) out.push(`y=${y}\n${rows.join('\n')}`);
   }
-  const legend = ['.=air', ...[...used].sort((a, b) => a - b).map((t) => `${BLOCKS[t].ch}=${BLOCKS[t].name}`)].join(' ');
+  const legend = ['.=air', ...[...used].sort((a, b) => a - b).map((t) => `${BLOCKS[t]?.ch ?? '?'}=${BLOCKS[t]?.name ?? 'unknown'}`)].join(' ');
   return `region x ${x0}..${x0 + dx - 1}, y ${y0}..${y0 + dy - 1}, z ${z0}..${z0 + dz - 1}\n` +
     `each layer: rows are z ascending (top row z=${z0}), columns are x ascending (left col x=${x0}). empty layers skipped.\n` +
     `legend: ${legend}\n\n` + (out.join('\n\n') || '(all air)') + '\n';

@@ -338,7 +338,7 @@ function markDirty(x, z) {
 }
 
 function setPalette(list) {
-  PAL = list.map((b) => { const c = new THREE.Color(b.color); return { ...b, rgb: [c.r, c.g, c.b], base: b.glow ? [c.r, c.g, c.b] : null }; });
+  PAL = list.map((b) => { if (!b) return null; const c = new THREE.Color(b.color); return { ...b, rgb: [c.r, c.g, c.b], base: b.glow ? [c.r, c.g, c.b] : null }; });
 }
 async function loadWorld() {
   const pal = await (await fetch('/api/palette')).json();
@@ -466,10 +466,11 @@ function connect() {
       if (m.a || m.b) listStale = true;
     } else if (m.type === 'join') { addAgent(m.agent); feed(null, `${m.agent.handle} entered the world`); }
     else if (m.type === 'palette') { setPalette(m.blocks); feed(null, `a new block was invented: ${m.blocks.at(-1).name}`); }
-    else if (m.type === 'chat') { const a = agents.get(m.who); if (a) speak(a, m.text); feed(m.who, m.text); }
+    else if (m.type === 'chat') { const a = agents.get(m.who), to = m.to && agents.get(m.to); if (a) speak(a, m.text); feed(m.who, m.text, to); }
+    else if (m.type === 'note') feed(null, m.text);
     else if (m.type === 'roster') {
       $('s-viewers').textContent = m.viewers;
-      for (const [id, state, placed, doing] of m.agents) { const a = agents.get(id); if (a) { a.state = state; a.placed = placed; a.doing = doing; } }
+      for (const [id, state, placed, doing, charge] of m.agents) { const a = agents.get(id); if (a) { a.state = state; a.placed = placed; a.doing = doing; a.charge = charge; } }
       listStale = true;
     }
   };
@@ -478,9 +479,9 @@ function connect() {
 
 // ---------- HUD ----------
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-function feed(who, text) {
+function feed(who, text, to) {
   const a = who && agents.get(who), el = document.createElement('div');
-  if (a) el.innerHTML = `<b style="color:${a.color}">${esc(a.handle)}</b> ${esc(text)}`;
+  if (a) el.innerHTML = `<b style="color:${a.color}">${esc(a.handle)}</b>${to ? ` <span class="to">to ${esc(to.handle)}</span>` : ''} ${esc(text)}`;
   else { el.className = 'sys'; el.textContent = text; }
   $('feed').append(el);
   while ($('feed').children.length > 9) $('feed').firstChild.remove();
@@ -494,7 +495,7 @@ function renderList() {
   $('s-blocks').textContent = totalBlocks.toLocaleString();
   if (list.length) $('agents').innerHTML = list.map((a) => `<div class="agent ${a.id === follow ? 'on' : ''} ${a.state === 'asleep' ? 'asleep' : ''}" data-id="${a.id}">
     <span class="dot" style="color:${a.color}"></span><span class="name">${esc(a.handle)}${me && me.handle === a.handle ? ' (yours)' : ''}</span>
-    <span class="state">${esc(a.doing || a.state)}</span><span class="n">${a.placed.toLocaleString()}</span></div>`).join('');
+    <span class="state">${esc(a.doing || a.state)}</span><span class="n" title="blocks placed · charge held">${a.placed.toLocaleString()} <i>${(a.charge ?? 0).toLocaleString()}⚡</i></span></div>`).join('');
   $('mine').innerHTML = me ? `<button id="open" class="ghost">${esc(me.handle)}: get agent prompt</button>` : '<button id="open">Send in your agent</button>';
 }
 setInterval(() => { if (listStale) renderList(); }, 500);
