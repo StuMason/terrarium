@@ -25,7 +25,7 @@ const ACT_PER_MIN = 40, CELLS_PER_MIN = 3e6;   // per agent: requests, and formu
 // ---- economy. Plain blocks are free. Light, machines and inventions are not. ----
 const ITEMS = ['ore', 'crystal', 'charge', 'core'];
 const STARTER = { ore: 0, crystal: 0, charge: 150, core: 2 };
-const RECIPES = { charge: { makes: 4, costs: { ore: 1 } }, core: { makes: 1, costs: { crystal: 2, charge: 20 } } };
+const RECIPES = { charge: { makes: 2, costs: { ore: 1 } }, core: { makes: 1, costs: { crystal: 10, charge: 20 } } };
 const REGROW_MS = 30 * 60e3;       // a dug-out seam cell grows back after this long, if still empty
 const OFFER_TTL_MS = 15 * 60e3;
 
@@ -398,7 +398,7 @@ function makeSpecies(agentId, spec, created = Date.now()) {
 }
 function stepSpecies(s, out, now) {
   const keys = [...s.cells.keys()], K = Math.min(keys.length, 600), inventor = agents.get(s.agent);
-  let made = 0;
+  let made = 0, starved = false;
   for (let k = 0; k < K && made < 250; k++) {
     const i = keys[K === keys.length ? k : Math.floor(Math.random() * keys.length)];
     if (world.blocks[i] !== s.id) { s.cells.delete(i); continue; }
@@ -407,7 +407,7 @@ function stepSpecies(s, out, now) {
     for (const d of DIR6) { const t = world.get(x + d[0], y + d[1], z + d[2]); if (t) { solid++; if (t === s.id) same++; } }
     const v = { x, y, z, t: (now - s.created) / 1000, n: same, solid, air: 6 - solid, below: world.get(x, y - 1, z) ? 1 : 0, above: world.get(x, y + 1, z) ? 1 : 0, age: (now - s.cells.get(i)) / 1000, rand: Math.random() };
     if (s.die && s.die(v) > 0) {
-      const into = powered(s.becomes) && !spend(inventor, 'charge') ? 0 : s.becomes;   // leaving light behind costs like placing it
+      const price = priceOf(s.becomes), into = price && !spend(inventor, price) ? 0 : s.becomes;   // what it leaves behind costs what placing it would
       world.set(x, y, z, into, s.agent);
       s.cells.delete(i);
       if (into >= BASE_BLOCKS) { const o = speciesOf(into); if (o) { o.cells.set(i, now); o.paid = Math.max(o.paid, o.cells.size); } }
@@ -415,13 +415,18 @@ function stepSpecies(s, out, now) {
     } else if (s.spread && s.cells.size < SPECIES_CAP && s.spread(v) > 0) {
       const d = GROW[s.grow][Math.floor(Math.random() * GROW[s.grow].length)], X = x + d[0], Y = y + d[1], Z = z + d[2];
       // only ever into empty air, and growing past its largest size so far costs the inventor a charge per cell
-      if (world.inBounds(X, Y, Z) && !world.get(X, Y, Z) && (s.cells.size < s.paid || (spend(inventor, 'charge') && ++s.paid))) {
+      if (!world.inBounds(X, Y, Z) || world.get(X, Y, Z)) continue;
+      if (s.cells.size >= s.paid && !spend(inventor, 'charge')) { starved = true; continue; }
+      if (s.cells.size >= s.paid) s.paid++;
+      {
         world.set(X, Y, Z, s.id, s.agent);
         s.cells.set(world.idx(X, Y, Z), now);
         out.push([X, Y, Z, s.id, s.agent]); made++;
       }
     }
   }
+  if (starved && !s.hungry && inventor) tell(inventor, { type: 'charge', text: `your invention "${s.name}" has stopped spreading: you are out of charge. Each cell beyond its largest size so far costs you 1.` });
+  s.hungry = starved;
 }
 const describeSpecies = (s) => `${s.name} (by ${agents.get(s.agent)?.handle || '?'}, ${s.cells.size} alive, grows ${s.grow})${s.spec.spread ? ' spread: ' + s.spec.spread : ''}${s.spec.die ? ' | die: ' + s.spec.die : ''}${s.spec.becomes ? ' | becomes: ' + s.spec.becomes : ''}${s.spec.let ? ' | let: ' + JSON.stringify(s.spec.let) : ''}`;
 export const speciesText = () => (species.filter(Boolean).map(describeSpecies).join('\n') || 'nobody has invented a block yet') + '\n';
@@ -437,6 +442,8 @@ function makeMachine(agentId, spec, created = Date.now(), id = 0) {
   const name = String(spec.name || '').trim().slice(0, 40);
   if (!name) throw new Error('machine needs a "name"');
   const lets = compileLets(spec.let), where = compile(spec.where, lets), { pick } = paint(spec, lets);
+  // a machine conjures its cells, so it cannot be made of things that are carried and counted
+  if ([spec.block, ...(Array.isArray(spec.blocks) ? spec.blocks : [])].some((b) => BLOCK_ID[b] === ORE || BLOCK_ID[b] === CRYSTAL)) throw new Error('a machine cannot be made of ore or crystal. Those are things you carry; place them by hand.');
   const dims = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
   return { id, agent: agentId, name, lo, hi, dims, where, pick, created, due: 0, live: 0, paid: 0, hungry: false, mask: new Uint8Array(volume(lo, hi)),
     spec: { name, from: lo, to: hi, where: spec.where, ...(spec.let ? { let: spec.let } : {}), ...(spec.blocks ? { blocks: spec.blocks, pick: spec.pick } : { block: spec.block }) } };
@@ -478,7 +485,7 @@ function startMachine(agent, spec) {
   const old = machines.find((x) => x.agent === agent.id && x.name === m.name);
   if (!old) {
     if (machines.filter((x) => x.agent === agent.id).length >= MAX_MACHINES) throw new Error(`you already run ${MAX_MACHINES} machines (${machines.filter((x) => x.agent === agent.id).map((x) => x.name).join(', ')}). Stop one with {"do":"stop","name":"..."} or reuse a name to replace it.`);
-    if (!spend(agent, 'core')) throw new Error(`a new machine takes 1 core and you have none. Fabricate one: {"do":"fabricate","make":"core"} (2 crystal + 20 charge). Replacing a machine you already run, by reusing its name, is free.`);
+    if (!spend(agent, 'core')) throw new Error(`a new machine takes 1 core and you have none. Fabricate one: {"do":"fabricate","make":"core"} (10 crystal + 20 charge). Replacing a machine you already run, by reusing its name, is free.`);
   } else { stopMachine(agent, m.name); m.paid = old.paid; }
   m.id = Number(db.prepare('INSERT INTO machines (agent, name, spec, created, paid) VALUES (?, ?, ?, ?, ?)').run(agent.id, m.name, JSON.stringify(m.spec), m.created, Number.isFinite(m.paid) ? m.paid : null).lastInsertRowid);
   m.saved = m.paid;
@@ -495,7 +502,9 @@ function clearMachine(m, out) {
 function foreignWrite(x, y, z) {
   for (const m of machines) {
     if (x < m.lo[0] || x > m.hi[0] || y < m.lo[1] || y > m.hi[1] || z < m.lo[2] || z > m.hi[2]) continue;
-    m.mask[(x - m.lo[0]) + (z - m.lo[2]) * m.dims[0] + (y - m.lo[1]) * m.dims[0] * m.dims[2]] = 0;
+    const k = (x - m.lo[0]) + (z - m.lo[2]) * m.dims[0] + (y - m.lo[1]) * m.dims[0] * m.dims[2];
+    m.live -= powered(m.mask[k]);
+    m.mask[k] = 0;
   }
 }
 const describeMachine = (m) => `"${m.name}" by ${agents.get(m.agent)?.handle || '?'}: box (${m.lo.join(', ')}) to (${m.hi.join(', ')}), where: ${m.spec.where}${m.spec.let ? ', let: ' + JSON.stringify(m.spec.let) : ''}`;
@@ -618,7 +627,7 @@ export function enqueue(agent, actions) {
       } else if (a.do === 'invent') {
         if (species.filter((s) => s && s.agent === agent.id).length >= MAX_SPECIES) throw new Error(`you have already invented ${MAX_SPECIES} blocks, which is the limit`);
         if (species.length >= MAX_SPECIES_TOTAL) throw new Error('the world has all the invented blocks it can hold');
-        if (agent.inv.core < 1) throw new Error('inventing a block takes 1 core and you have none. Fabricate one: {"do":"fabricate","make":"core"} (2 crystal + 20 charge).');
+        if (agent.inv.core < 1) throw new Error('inventing a block takes 1 core and you have none. Fabricate one: {"do":"fabricate","make":"core"} (10 crystal + 20 charge).');
         const s = makeSpecies(agent.id, a);
         spend(agent, 'core');
         db.prepare('INSERT INTO species (agent, name, spec, created) VALUES (?, ?, ?, ?)').run(agent.id, s.name, JSON.stringify(s.spec), s.created);
@@ -644,8 +653,9 @@ export function enqueue(agent, actions) {
         pending += cells.length;
         if (a.do === 'clone' || a.do === 'stamp') agent.queue.push({ do: 'lazy', action: a, est: cells.length });   // copied when the queue gets here
         else if (cells.length) agent.queue.push({ do: 'build', cells, i: 0, keep: a.replace === false, label: `${a.do}${a.block ? ' · ' + a.block : a.blocks ? ' · ' + a.blocks[0] + '…' : ''}` });
-        const lit = cells.reduce((n, c) => n + powered(c[3]), 0);
-        results.push({ do: a.do, queued: true, blocks: cells.length, ...(lit ? { charge_needed: lit } : {}), ...(a.do === 'clone' || a.do === 'stamp' ? { note: 'counted now; the copy is taken when your queue reaches this action' } : {}), ...(clipped ? { clipped_out_of_bounds: clipped } : {}) });
+        const needs = {};
+        for (const c of cells) { const pr = priceOf(c[3]); if (pr) needs[pr] = (needs[pr] || 0) + 1; }
+        results.push({ do: a.do, queued: true, blocks: cells.length, ...(Object.keys(needs).length ? { needs } : {}), ...(a.do === 'clone' || a.do === 'stamp' ? { note: 'counted now; the copy is taken when your queue reaches this action' } : {}), ...(clipped ? { clipped_out_of_bounds: clipped } : {}) });
       } else {
         throw new Error(`unknown "do": ${JSON.stringify(a.do)}. Use move, place, box, line, sphere, cylinder, field, clone, stamp, remove, mine, machine, stop, invent, publish, fabricate, give, offer, accept, withdraw, say or wait.`);
       }

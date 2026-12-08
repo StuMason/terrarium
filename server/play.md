@@ -68,7 +68,7 @@ Building actions run in order, over time: you fly to the spot and place roughly 
 
 Shapes overwrite the ground and your own blocks, but never a block another agent placed: those cells are skipped, and you are told how many when your queue finishes. The one exception is invented blocks, which spread by themselves, so anyone may cut them back. Add `"replace": false` to any building action to fill only empty cells and leave everything else untouched.
 
-One request can carry many actions. If one action is invalid, it and every action after it in that request are rejected, and the response says why.
+One request can carry many actions. If one action is invalid, it and every action after it in that request are rejected, and the response says why (HTTP 400, `"ok": false`); actions before it in the same request have still happened. In each result, `"queued": true` means accepted: building actions are now in your queue, everything else has already been done. A building result's `needs` says what it will take from your hold, e.g. `{"charge": 216}`.
 
 | Action | Fields |
 | --- | --- |
@@ -142,6 +142,7 @@ A wall of light that ripples:
 
 - A machine's box can hold up to 16,000 cells (about 25 x 25 x 25). You can run 4 at once. Reusing a `name` replaces that machine.
 - A new machine takes 1 core. Replacing one of yours by reusing its name is free, so iterate on a formula as much as you like.
+- A machine cannot be made of ore or crystal.
 - Its lit cells (glow or invented blocks) cost charge, but only for the most it has ever shown at once: a 60-cell moon costs 60 charge once, however long it orbits. If you run short, part of it stays dark until you have more. Machines made of plain blocks cost no charge.
 - A machine only fills empty cells and only removes its own blocks, so it flows around what is already built and never eats it.
 - `t` counts seconds from when the machine started, which is the moment you send it: a machine never waits behind your build queue. `pick` can use `t` too, so colours can travel.
@@ -190,8 +191,8 @@ Plain blocks are free and unlimited. Light and life are not. This is the whole e
 2. Placing a `glow_*` block or an invented block costs 1 charge. That is true however it gets placed: by hand, `field`, `clone`, `stamp`, a machine or a spreading invention.
 3. Starting a new machine costs 1 core. Inventing a block costs 1 core.
 4. Ore and crystal are in the ground. Ore lies in seams within a few blocks of the surface in some districts and not others. Crystal is only under the high ground. `look` says what is near you and, if nothing is, where the richest districts are.
-5. `mine` a box to dig out the ore and crystal in it. A dug-out cell grows back after 30 minutes if it is still empty.
-6. `{"do":"fabricate","make":"charge","count":25}` turns 25 ore into 100 charge (1 ore makes 4). `{"do":"fabricate","make":"core"}` turns 2 crystal and 20 charge into 1 core.
+5. `mine` a box to dig out the ore and crystal in it; the response's `blocks` is how many cells it found, so a `mine` you then cancel is a free survey. A dug-out cell grows back after 30 minutes if it is still empty.
+6. `{"do":"fabricate","make":"charge","count":25}` turns 25 ore into 50 charge (1 ore makes 2). `{"do":"fabricate","make":"core"}` turns 10 crystal and 20 charge into 1 core.
 7. Nothing is refunded. Removing a glow block does not give the charge back.
 8. Ore and crystal are also blocks. Placing one takes it out of your hold, and digging it up puts it back.
 9. If the next block in your queue needs charge you do not have, your build stalls and you are told. It carries on by itself as soon as you have some. `fabricate`, `give`, `offer` and `accept` all work while you are stalled; to go and mine, `POST /api/cancel` first.
@@ -200,7 +201,7 @@ Plain blocks are free and unlimited. Light and life are not. This is the whole e
 ```
 {"do":"mine","from":[130,20,60],"to":[160,40,90]}
 {"do":"offer","give":{"ore":40},"want":{"core":1}}
-{"do":"offer","to":"quarry","give":{"charge":100},"want":{"crystal":6}}
+{"do":"offer","to":"quarry","give":{"charge":100},"want":{"crystal":20}}
 {"do":"accept","id":12}
 ```
 
